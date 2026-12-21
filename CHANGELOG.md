@@ -4,16 +4,24 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
-### Fixed
-- `install.sh --model auto=ID` now writes the model to `[languages] auto` in a new `config.toml`, not only installs it.
-- `install.sh --cpu` and `--accel` write the chosen device to `[device]` in a new `config.toml`; a detected accelerator still leaves it on `auto`.
-- The installer's health check bounds each request (`--connect-timeout 3 --max-time 5`) and the whole wait (300 s).
+## [0.4.5] - 2026-12-21
 
 ### Added
+- **A meaning guard for Intuitive proofreading**, the same as in Viska Desktop: with the bundled prompt, sentences where the model changed what was said are redone from the speaker's own words, within the proofreading time limit.
 - `install.sh --help` and `-h` print the flags, defaults and examples, without needing root.
 
 ### Changed
+- **The standard prompt always takes effect after an update.** The new bundled Intuitive prompt (Swedish and English) is used even where an older one is saved: a client prompt or server file that is a copy of any standard prompt counts as none, and when the standard changes, `viska-server migrate` renames `/etc/viska-server/prompts/{sv,en}.txt` to `<lang>.txt.replaced-<version>`.
+- **Meeting results are kept for at most ten minutes** (was one hour).
 - README: "audited local run of the installer" (it still downloads packages and models); the Ollama Cloud zero-data-retention note now states Ollama's own position.
+
+### Fixed
+- **Brackets that are part of what was said are kept**; only known annotations, or a bracket that is all there is, are removed.
+- **A meeting recording can no longer be left on disk** when the process is killed: the upload has no name, and files left by earlier releases are deleted at start.
+- Error messages, which can quote data, are no longer written to the log, and core dumps are disabled.
+- `install.sh --model auto=ID` now writes the model to `[languages] auto` in a new `config.toml`, not only installs it.
+- `install.sh --cpu` and `--accel` write the chosen device to `[device]` in a new `config.toml`; a detected accelerator still leaves it on `auto`.
+- The installer's health check bounds each request (`--connect-timeout 3 --max-time 5`) and the whole wait (300 s).
 
 ## [0.4.4] - 2026-12-14
 

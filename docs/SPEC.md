@@ -24,7 +24,7 @@ GPU. NVIDIA comes first; AMD/ROCm is experimental.
 | `/usr/local/bin/viska-server` | root | symlink to the launcher |
 | `/etc/viska-server/config.toml` | root:viska-server 0640 | the admin config (commented, see §5) |
 | `/etc/viska-server/secrets.env` | root:viska-server 0640 | `VISKA_SERVER_TOKEN=`, `OLLAMA_API_KEY=`, `OPENAI_COMPAT_API_KEY=` |
-| `/etc/viska-server/prompts/{sv,en}.txt` | root:viska-server 0640 | optional prompt overrides (absent or empty = bundled) |
+| `/etc/viska-server/prompts/{sv,en}.txt` | root:viska-server 0640 | optional prompt overrides (absent, empty, unreadable or a copy of a standard prompt = bundled); `migrate` renames them to `<lang>.txt.replaced-<version>` when the standard prompt changes |
 | `/etc/viska-server/install.env` | root 0644 | install profile: `ACCEL=cuda\|rocm\|cpu`, `EXPOSE=tailscale\|caddy\|none` (optionally with `lan`, see §14), `PUBLIC_URL=`, and `LAN_PORT=` only when `lan` was chosen |
 | `/var/lib/viska-server/` | viska-server 0750 (StateDirectory) | `models/<id>/`, `hf/`, `state.json` (measured VRAM per model, schema) |
 | `/var/lib/viska-server/tls/` | viska-server 0700 | `host.key` (0600) and `host.crt` (0644) for the optional local-network listener (§14); exists only after `lan enable` |
@@ -36,7 +36,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 
 ## 3. Package
 
-- Python package `viska_server`, distribution `viska-server`, version **0.4.4**. Python ≥ 3.10, because Ubuntu 22.04 ships 3.10.
+- Python package `viska_server`, distribution `viska-server`, version **0.4.5**. Python ≥ 3.10, because Ubuntu 22.04 ships 3.10.
 - Dependencies:
   - required: `fastapi`, `uvicorn[standard]`, `faster-whisper>=1.1`, `ctranslate2>=4.6`, `httpx`, `numpy`, `python-multipart`, `tomlkit`, `qrcode`, `cryptography`
   - extra `cuda`: `nvidia-cublas-cu12`, `nvidia-cudnn-cu12==9.*`, `nvidia-ml-py`
@@ -64,7 +64,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 ## 4. Protocol (HOST_PROTOCOL v1 plus these additive extensions)
 
 - **`GET /health`** (no auth, no keyring, no network, no model access):
-  `{"status":"ok","app":"viska","product":"viska-server","version":"0.4.4","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"max_prompt_chars":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
+  `{"status":"ok","app":"viska","product":"viska-server","version":"0.4.5","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"max_prompt_chars":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.
@@ -87,13 +87,21 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
   - The upload is decoded by an ffmpeg pipe with decoding capped at `max_audio_seconds + 1` and PCM reading capped at `max_audio_seconds`; nothing is written to disk.
 - **`POST|GET|DELETE /v1/meetings`** (auth; needs ffmpeg and sherpa-onnx, listed as `meetings` in `/health` features): meeting and interview transcription with speakers.
   - `POST` takes the recording as the raw body (`language`, `num_speakers` 1–10 and `diarize` in the query) and answers 202 `{"id":…,"status":"queued"}`; at most `[meetings] max_jobs` unfinished jobs (429 `busy`).
-  - `GET /v1/meetings/{id}` returns `status` (`queued`, `transcribing`, `diarizing`, `cancelling`, `done`, `error`, `cancelled`), `progress` (0–1), `error` (`too_long`, `bad_audio`, `internal`) and, when `done`, `result` (`language`, `duration`, `speakers`, `segments` with `start`, `end`, `speaker`, `text`, and a plain `text`). Jobs live in memory and expire an hour after they finished.
+  - `GET /v1/meetings/{id}` returns `status` (`queued`, `transcribing`, `diarizing`, `cancelling`, `done`, `error`, `cancelled`), `progress` (0–1), `error` (`too_long`, `bad_audio`, `internal`) and, when `done`, `result` (`language`, `duration`, `speakers`, `segments` with `start`, `end`, `speaker`, `text`, and a plain `text`). Jobs and results live only in memory and expire at most ten minutes after they finished.
+  - The upload goes to a temporary file without a name under `<state>/meetings`, so it disappears with the process. ffmpeg reads the open file as `/dev/fd/N` (seekable, for mp4/m4a with the index at the end). `upload-*` files left by earlier releases are deleted at start.
   - `DELETE /v1/meetings/{id}` never waits for the work. A job that is still running gets its cancel flag raised and the answer is 202 `{"id":…,"status":"cancelling"}` at once (repeating it gives the same answer); `GET` shows `cancelling` until the job has stopped and then `cancelled`, without a `result`. A finished job (`done`, `error`, `cancelled`) is removed and answered with 204; an unknown id is 404.
   - The flag is checked while ffmpeg decodes the upload (the process is killed), between the two-minute ASR chunks, before diarization and inside it (the progress callback returns 1). A cancelled job never becomes `done`, and its uploaded file is removed when it has stopped. A `cancelling` job still occupies its slot until then.
 - **Client prompt semantics:** the prompt replaces the system prompt for the intuitive level. The server
   still adds the `<dictation>` frame and the unwrapping, so a client prompt can never disable the
   data framing.
   - Priority: client `prompt` (if `allow_client_prompt`) → `/etc/viska-server/prompts/<lang>.txt` (non-empty) → bundled `intuitive`.
+  - A client prompt or server file whose trimmed text has a SHA-256 listed in `vendor/prompts/standard.json`
+    (every standard prompt Viska has shipped) counts as absent, so old copies follow the current standard.
+- **Meaning guard:** only when the bundled prompt was used (`prompt_source: "default"`), `fidelity.repair`
+  compares the recognized and proofread text after the hesitation dots are tidied, and redoes sentences whose
+  meaning changed from the speaker's words. It may ask the model again, for punctuation only, with the
+  language's `frame`. These calls share the dictation's proofreading time limit: with less than 1.5 s left no
+  call is made and the speaker's words are used. A failure in the guard never fails the dictation.
   - When the prompt is too long: `bad_request`.
   - With `allow_client_prompt=false` the prompt is ignored, `prompt_source` reflects what was used, and a log line says `client_prompt_ignored`.
 - **Auth:**
@@ -106,7 +114,9 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
   - 600 s audio (`too_long`); absolute session deadline 660 s; idle 30 s
   - `max_sessions` (default 4) concurrent WS sessions
   - uvicorn: `workers=1`, `timeout_keep_alive=5`, `limit_concurrency=64`, `ws_ping_interval=20`, `ws_ping_timeout=20`, `ws_per_message_deflate=False`, `timeout_graceful_shutdown=30`, `proxy_headers=True`, `access_log=False`
-- **Privacy:** never log audio, text, prompt text or tokens; log only durations, sizes, codes and model ids.
+- **Privacy:** the server never stores audio or transcripts; only clients may keep them, when their user chose that.
+  Never log audio, text, prompt text or tokens; log only durations, sizes, codes and model ids. Exception messages
+  can quote data, so only the exception type and the source line are logged. Core dumps are disabled.
 
 ### Use with other OpenAI-compatible clients
 
@@ -368,7 +378,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 | `update` | `systemctl start viska-server-update.service`, then follows the journal |
 | `update --check` | asks the updater for the available version without installing |
 | `doctor` | checks: OS, systemd, driver and `nvidia-smi`, CUDA libraries importable, `ctranslate2.get_cuda_device_count()`, ROCm devices, config validity, mapped models installed, port listening, `/health`, Tailscale/Caddy status, disk space in `/var/lib`, clock sync; with the local network on also: the listener answers with TLS, the certificate is readable and matches its key, the served certificate matches `host.crt`, and a warning when any adapter has a public IPv4 address |
-| `migrate` | run by the updater: migrates config schema and state |
+| `migrate` | run by the updater: migrates config schema and state, and retires server prompts when the standard prompt changed |
 | `version` | |
 
 ## 11. Install, update, uninstall
@@ -436,6 +446,11 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 4. Download the wheel (≤ 200 MB) and check size and sha256. Build `/opt/viska-server/releases/<v>.tmp`, install the wheel with the extras from install.env, and rename the directory to `<v>`.
 5. Send `drain` (timeout 600 s); if active sessions remain, `resume` and exit, so the next run retries.
 6. Back up config.toml, run `<new>/bin/viska-server migrate`, switch `current` atomically (`ln -sfn` to a tmp name, then `mv -T`), and `systemctl restart viska-server`.
+   - `migrate` keeps the SHA-256 of each bundled standard prompt in `<state>/migrations/standard-prompt-{sv,en}`.
+     When it differs (or the marker is missing), an existing `prompts/<lang>.txt` is renamed to
+     `<lang>.txt.replaced-<version>`, `prompt.<lang>=standard` is reported, and the marker is written even when
+     there was no file. A file that cannot be moved is logged and tried again next time; it never fails the update.
+     A rollback does not move the file back.
 7. Health gate: `/health` on the configured bind address and port must return `ready:true` and the control `status` must show the home model in `gpu` (if one is configured) within 300 s.
    - **On failure:** switch `current` back, restore the config backup, restart, add the version to `bad_versions`, log an ERROR and exit 1.
    - **On success:** store the seq and keep the previous release plus the current one; delete older releases.
@@ -451,9 +466,10 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 
 ## 12. Shared contract with Viska Desktop
 
-- `vendor/` holds `prompts/sv.json`, `prompts/en.json`, `hallucinations.json`, `models.json` (CT2 entries only, schema unchanged) and `HOST_PROTOCOL.md`, plus `SOURCE.json` with the source repo commit and the sha256 of each file.
-- `scripts/sync-shared.sh` copies the files from `../desktop`, then rewrites `SOURCE.json`.
-- `tests/test_shared_sync.py` checks the vendored files against `SOURCE.json`. When `../desktop` exists, it also compares them with the desktop files and fails with a "run scripts/sync-shared.sh" hint.
+- `diarize.py` and `fidelity.py` are verbatim copies of the desktop modules with a "Synced from" header.
+- `vendor/` holds `prompts/sv.json`, `prompts/en.json`, `prompts/standard.json`, `hallucinations.json`, `models.json` (CT2 entries only, schema unchanged) and `HOST_PROTOCOL.md`, plus `SOURCE.json` with the source repo commit and the sha256 of each file.
+- `scripts/sync-shared.sh` copies the files from `../desktop` (or `VISKA_DESKTOP_DIR`), then rewrites `SOURCE.json`.
+- `tests/test_shared_sync.py` checks the vendored files against `SOURCE.json`. When `VISKA_DESKTOP_DIR` or `../desktop` exists, it also compares them with the desktop files and fails with a "run scripts/sync-shared.sh" hint.
 
 ## 13. Tests
 

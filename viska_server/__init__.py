@@ -1,3 +1,3 @@
 """Viska Server standalone dictation service."""
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"
