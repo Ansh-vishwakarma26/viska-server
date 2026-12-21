@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import logging
@@ -12,11 +13,13 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from typing import Any
+from pathlib import Path
+from typing import IO, Any
 
 import numpy as np
 from fastapi import FastAPI, Request, WebSocket
@@ -41,6 +44,15 @@ from .stats import Stats
 
 log = logging.getLogger(__name__)
 LANG = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
+# A finished meeting job, with its transcript, stays in memory for at most this long.
+MEETING_RESULT_SECONDS = 600
+MEETING_EXPIRY_INTERVAL = 15
+
+
+def where(exc: BaseException) -> str:
+    """File and line that raised. Exception messages are never logged: they can quote data."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    return f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "unknown"
 
 
 def language(value: Any) -> str | None:
@@ -141,9 +153,21 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     def expire_meetings() -> None:
         now = time.monotonic()
         for key, job in list(meetings.items()):
-            if job["status"] in ("done", "error", "cancelled") and now - job["updated"] > 3600:
+            # One sweep early, so that no result outlives the limit between two sweeps.
+            if job["status"] in ("done", "error", "cancelled") and now - job["updated"] >= MEETING_RESULT_SECONDS - MEETING_EXPIRY_INTERVAL:
                 meetings.pop(key, None)
 
+    def remove_leftover_uploads() -> None:
+        # Releases before 0.4.5 gave uploads a name, which a killed process left behind.
+        for leftover in meeting_dir.glob("upload-*"):
+            with contextlib.suppress(OSError):
+                leftover.unlink()
+
+    async def expiry_loop() -> None:
+        # Its own task: model loading in periodic() must not delay the expiry.
+        while True:
+            await asyncio.sleep(MEETING_EXPIRY_INTERVAL)
+            expire_meetings()
 
     async def refresh() -> None:
         nonlocal available
@@ -159,7 +183,6 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         while True:
             await asyncio.sleep(15)
             await schedule.reap()
-            expire_meetings()
 
     async def availability_loop() -> None:
         while True:
@@ -183,12 +206,13 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         app.state.loop = asyncio.get_running_loop()
+        remove_leftover_uploads()
         await refresh()
         if control_socket:
             await control.start()
         await schedule.warm_home()
         notify("READY=1")
-        tasks.extend(asyncio.create_task(coro()) for coro in (periodic, availability_loop, watchdog, hourly))
+        tasks.extend(asyncio.create_task(coro()) for coro in (periodic, expiry_loop, availability_loop, watchdog, hourly))
         yield
         notify("STOPPING=1")
         for task in tasks:
@@ -576,7 +600,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         except WebSocketDisconnect:
             pass
         except Exception as exc:  # noqa: BLE001 - websocket cleanup boundary
-            log.error("dictate_failed type=%s", type(exc).__name__)
+            log.error("dictate_failed type=%s at=%s", type(exc).__name__, where(exc))
             try:
                 await error("internal", "internal error")
             except Exception:  # noqa: BLE001, S110 - disconnected socket
@@ -605,13 +629,19 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
                                 headers={"WWW-Authenticate": "Bearer"})
         return None
 
-    def decode_meeting(path: str, max_seconds: int, cancelled: threading.Event) -> np.ndarray:
-        command = ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-t", str(max_seconds + 1),
+    def decode_meeting(upload: IO[bytes], max_seconds: int, cancelled: threading.Event) -> np.ndarray:
+        # The upload has no name, so ffmpeg gets the open file itself. It stays seekable,
+        # which mp4/m4a needs when the index is at the end. On macOS /dev/fd shares the
+        # read position with ours, hence the rewind.
+        descriptor = upload.fileno()
+        upload.flush()
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-i", f"/dev/fd/{descriptor}", "-t", str(max_seconds + 1),
                    "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"]
         timeout = max(120, max_seconds // 2)
         # Decode into a bounded disk file instead of capturing up to 900 MiB of PCM in a pipe.
-        with tempfile.TemporaryFile(dir=meeting_dir) as output:
-            process = subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL)
+        with tempfile.TemporaryFile(dir=meeting_dir, prefix="upload-pcm-") as output:
+            process = subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL, pass_fds=(descriptor,))
             deadline = time.monotonic() + timeout
             try:
                 while True:
@@ -635,7 +665,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             raise AudioTooLong("meeting exceeds duration limit")
         return audio
 
-    async def process_meeting(key: str, path: str, lang: str | None, count: int | None,
+    async def process_meeting(key: str, upload: IO[bytes], lang: str | None, count: int | None,
                               with_diarization: bool, model: str, config: Settings) -> None:
         job = meetings[key]
         loop = asyncio.get_running_loop()
@@ -643,7 +673,8 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             if job["cancel"].is_set():
                 return  # cancelled while queued; "cancelling" stays until the finally below
             job["status"] = "transcribing"
-            audio = await loop.run_in_executor(io, decode_meeting, path, config.meetings["max_seconds"], job["cancel"])
+            audio = await loop.run_in_executor(io, decode_meeting, upload, config.meetings["max_seconds"], job["cancel"])
+            upload.close()  # the recording is gone as soon as it has been decoded
             if job["cancel"].is_set():
                 return
             duration = len(audio) / SAMPLE_RATE
@@ -696,20 +727,17 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             pass  # the finally below turns "cancelling" into "cancelled"
         except AudioTooLong:
             job["error"], job["status"] = "too_long", "error"
-        except subprocess.CalledProcessError:
-            log.exception("meeting_bad_audio id=%s", key)
+        except subprocess.CalledProcessError as exc:
+            log.error("meeting_bad_audio id=%s status=%s", key, exc.returncode)
             job["error"], job["status"] = "bad_audio", "error"
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            log.exception("meeting_failed id=%s", key)
+        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            log.error("meeting_failed id=%s type=%s at=%s", key, type(exc).__name__, where(exc))
             job["error"], job["status"] = "bad_audio", "error"
-        except Exception:  # isolated background job
-            log.exception("meeting_failed id=%s", key)
+        except Exception as exc:  # noqa: BLE001 - isolated background job
+            log.error("meeting_failed id=%s type=%s at=%s", key, type(exc).__name__, where(exc))
             job["error"], job["status"] = "internal", "error"
         finally:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
+            upload.close()
             if job["cancel"].is_set():
                 # Whatever the job was doing when it stopped, it never ends as done.
                 job["status"] = "cancelled"
@@ -742,7 +770,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             except ValueError:
                 return JSONResponse({"error": "bad_request"}, status_code=400)
         # The audio file is the raw request body (any format ffmpeg reads); options
-        # travel in the query string. It streams straight to disk under server state.
+        # travel in the query string. It streams to a nameless temporary file under server state.
         params = request.query_params
         raw_lang, raw_count = params.get("language", "auto"), params.get("num_speakers")
         raw_diarize = params.get("diarize", "true")
@@ -759,28 +787,30 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
         except NotReady:
             return JSONResponse({"error": "model_not_installed"}, status_code=409)
         meeting_dir.mkdir(parents=True, exist_ok=True)
-        path = None
+        # No name on disk: the recording disappears with the process, however it ends.
+        upload = tempfile.TemporaryFile(dir=meeting_dir, prefix="upload-")  # noqa: SIM115 - the job closes it
         accepted = False
         try:
             total = 0
-            with tempfile.NamedTemporaryFile(dir=meeting_dir, prefix="upload-", delete=False) as output:
-                path = output.name
-                async for chunk in request.stream():
-                    total += len(chunk)
-                    if total > limit:
-                        return JSONResponse({"error": "too_long"}, status_code=413)
-                    output.write(chunk)
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > limit:
+                    return JSONResponse({"error": "too_long"}, status_code=413)
+                upload.write(chunk)
             if total == 0:
                 return JSONResponse({"error": "bad_request"}, status_code=400)
             if job_slots_busy():
                 return JSONResponse({"error": "busy"}, status_code=429)
             accepted = True
         finally:
-            if path is not None and not accepted:
-                os.unlink(path)
+            if not accepted:
+                upload.close()
         key = uuid.uuid4().hex
         meetings[key] = {"status": "queued", "progress": 0.0, "updated": time.monotonic(), "cancel": threading.Event()}
-        meeting_tasks[key] = asyncio.create_task(process_meeting(key, path, lang, count, raw_diarize.lower() == "true", model, config))
+        task = asyncio.create_task(process_meeting(key, upload, lang, count, raw_diarize.lower() == "true", model, config))
+        # Also covers a task that is cancelled before it has started.
+        task.add_done_callback(lambda _: upload.close())
+        meeting_tasks[key] = task
         return JSONResponse({"id": key, "status": "queued"}, status_code=202)
 
     @app.get("/v1/meetings/{meeting_id}")
@@ -859,6 +889,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             parser = MultiPartParser(request.headers, memory_stream(), max_files=1, max_fields=10, max_part_size=limit + 1)
             # Starlette uses SpooledTemporaryFile; keep all allowed bytes in RAM.
             parser.spool_max_size = limit + 1
+            parser.max_file_size = limit + 1  # type: ignore[attr-defined]  # the name before Starlette 0.46
             try:
                 form = await parser.parse()
             except (MultiPartException, KeyError, TypeError, ValueError):
@@ -906,6 +937,9 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             except NotReady:
                 return reject("not_ready", 503)
             except (OSError, subprocess.TimeoutExpired):
+                return reject("internal", 500)
+            except Exception as exc:  # noqa: BLE001 - uvicorn would log the message with the traceback
+                log.error("transcription_failed type=%s at=%s", type(exc).__name__, where(exc))
                 return reject("internal", 500)
         finally:
             release_provider(upload_provider)

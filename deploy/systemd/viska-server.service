@@ -20,6 +20,8 @@ WatchdogSec=60
 TimeoutStartSec=600
 TimeoutStopSec=40
 OOMPolicy=kill
+# No core dumps: they would put audio and transcripts on disk.
+LimitCORE=0
 StateDirectory=viska-server
 RuntimeDirectory=viska-server
 RuntimeDirectoryMode=0750

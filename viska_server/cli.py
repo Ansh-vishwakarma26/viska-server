@@ -6,6 +6,7 @@ import asyncio
 import getpass
 import json
 import os
+import resource
 import secrets
 import shutil
 import subprocess
@@ -159,6 +160,8 @@ def serve() -> None:
 
     from .app import create_app
 
+    # A core dump of this process or of ffmpeg would write audio and text to disk.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     settings = Settings.load()
     app = create_app(settings)
 
