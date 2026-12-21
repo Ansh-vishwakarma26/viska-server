@@ -1,6 +1,7 @@
 #!/bin/sh
-# Copies the shared files (prompts, hallucination list, model catalog, host protocol,
-# diarization code) from a Viska Desktop checkout into viska_server/vendor.
+# Copies the shared files (prompts and the list of shipped standard prompts, hallucination
+# list, model catalog, host protocol, diarization and meaning-guard code) from a Viska
+# Desktop checkout into viska_server.
 # Run it from a checkout where the Viska repository is cloned beside this one as
 # `../desktop`, or point VISKA_DESKTOP_DIR at it.
 set -eu
@@ -8,13 +9,19 @@ repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 desktop="${VISKA_DESKTOP_DIR:-$repo/../desktop}"
 vendor="$repo/viska_server/vendor"
 mkdir -p "$vendor/prompts"
-for lang in sv en; do cp "$desktop/src/viska/core/proofread/prompts/$lang.json" "$vendor/prompts/$lang.json"; done
-printf '# Synced from desktop/src/viska/core/diarize.py — do not edit here.\n' > "$repo/viska_server/diarize.py"
-cat "$desktop/src/viska/core/diarize.py" >> "$repo/viska_server/diarize.py"
+for name in sv en standard; do cp "$desktop/src/viska/core/proofread/prompts/$name.json" "$vendor/prompts/$name.json"; done
+sync_code() {  # source below desktop/src/viska/core, target below viska_server
+    printf '# Synced from desktop/src/viska/core/%s — do not edit here.\n' "$1" > "$repo/viska_server/$2"
+    cat "$desktop/src/viska/core/$1" >> "$repo/viska_server/$2"
+}
+sync_code diarize.py diarize.py
+sync_code proofread/fidelity.py fidelity.py
 cp "$desktop/src/viska/data/hallucinations.json" "$vendor/hallucinations.json"
 cp "$desktop/docs/HOST_PROTOCOL.md" "$vendor/HOST_PROTOCOL.md"
 cp "$desktop/docs/HOST_PROTOCOL.md" "$repo/docs/HOST_PROTOCOL.md"
-"$repo/.venv/bin/python" -I - "$desktop/src/viska/data/models.json" "$vendor/models.json" "$vendor" "$desktop" <<'PY'
+python="$repo/.venv/bin/python"
+[ -x "$python" ] || python=python3  # a git worktree has no environment of its own
+"$python" -I - "$desktop/src/viska/data/models.json" "$vendor/models.json" "$vendor" "$desktop" <<'PY'
 import hashlib
 import json
 import pathlib

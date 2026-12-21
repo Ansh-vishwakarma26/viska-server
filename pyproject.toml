@@ -37,6 +37,10 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 
+[tool.ruff.lint.per-file-ignores]
+# Synced verbatim from Viska Desktop (scripts/sync-shared.sh), which lints it with other rules.
+"viska_server/fidelity.py" = ["BLE001", "RUF007"]
+
 [[tool.mypy.overrides]]
 # sherpa-onnx ships no type information.
 module = ["sherpa_onnx", "sherpa_onnx.*"]

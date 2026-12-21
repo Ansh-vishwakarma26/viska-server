@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from viska_server.catalog import catalog
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "viska_server/vendor"
-DESKTOP = ROOT.parent / "desktop"
+DESKTOP = Path(os.environ.get("VISKA_DESKTOP_DIR") or ROOT.parent / "desktop")
 
 
 def test_vendor_hashes():
@@ -21,8 +24,12 @@ def test_vendor_hashes():
 
 def test_desktop_contract():
     if not (DESKTOP / "src/viska").is_dir():  # a sibling "desktop" folder without the sources does not count
-        return
-    for name in ("sv", "en"):
+        pytest.skip("no Viska Desktop checkout (set VISKA_DESKTOP_DIR)")
+    for source_name, copy in (("diarize.py", "diarize.py"), ("proofread/fidelity.py", "fidelity.py")):
+        header, _, body = (ROOT / "viska_server" / copy).read_bytes().partition(b"\n")
+        assert header == f"# Synced from desktop/src/viska/core/{source_name} — do not edit here.".encode()
+        assert body == (DESKTOP / "src/viska/core" / source_name).read_bytes(), "run scripts/sync-shared.sh"
+    for name in ("sv", "en", "standard"):
         assert (DESKTOP / f"src/viska/core/proofread/prompts/{name}.json").read_bytes() == (VENDOR / f"prompts/{name}.json").read_bytes(), "run scripts/sync-shared.sh"
     assert (DESKTOP / "src/viska/data/hallucinations.json").read_bytes() == (VENDOR / "hallucinations.json").read_bytes(), "run scripts/sync-shared.sh"
     assert (DESKTOP / "docs/HOST_PROTOCOL.md").read_bytes() == (VENDOR / "HOST_PROTOCOL.md").read_bytes(), "run scripts/sync-shared.sh"
