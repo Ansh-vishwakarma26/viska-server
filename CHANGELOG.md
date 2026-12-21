@@ -19,6 +19,8 @@ All notable changes to Viska Server are documented here. This project follows [K
 - **Brackets that are part of what was said are kept**; only known annotations, or a bracket that is all there is, are removed.
 - **A meeting recording can no longer be left on disk** when the process is killed: the upload has no name, and files left by earlier releases are deleted at start.
 - Error messages, which can quote data, are no longer written to the log, and core dumps are disabled.
+- **Audio files with the index at the end** (most m4a and mp4 files) sent to `/v1/audio/transcriptions` gave an empty text; they are now decoded from a seekable file in memory.
+- The access token no longer reaches the log when a client sends it in the WebSocket address.
 - `install.sh --model auto=ID` now writes the model to `[languages] auto` in a new `config.toml`, not only installs it.
 - `install.sh --cpu` and `--accel` write the chosen device to `[device]` in a new `config.toml`; a detected accelerator still leaves it on `auto`.
 - The installer's health check bounds each request (`--connect-timeout 3 --max-time 5`) and the whole wait (300 s).

@@ -71,48 +71,70 @@ class AudioTooLong(ValueError):
     pass
 
 
-def decode_audio(data: bytes, max_seconds: int = 600) -> np.ndarray:
-    # ffmpeg stops decoding after one extra second; stop consuming PCM at the actual limit.
-    command = ["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-t", str(max_seconds + 1), "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"]
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    from threading import Thread
-
-    def feed() -> None:
-        try:
-            assert process.stdin is not None
-            process.stdin.write(data)
-            process.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-
-    writer = Thread(target=feed, daemon=True)
-    writer.start()
+def _memory_file(data: bytes) -> IO[bytes]:
+    """The upload as an open, seekable file that never touches the disk on Linux."""
+    if hasattr(os, "memfd_create"):
+        upload: IO[bytes] = os.fdopen(os.memfd_create("viska-upload"), "w+b")
+    else:  # macOS, development only: a file without a name
+        upload = tempfile.TemporaryFile()  # noqa: SIM115 - the caller closes it
     try:
-        assert process.stdout is not None
-        limit = max_seconds * SAMPLE_RATE * 4
-        pcm = bytearray()
-        deadline = time.monotonic() + 120
-        import select
-        while len(pcm) <= limit:
-            if not select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
-                raise subprocess.TimeoutExpired(command, 120)
-            chunk = process.stdout.read1(min(65536, limit + 4 - len(pcm)))  # type: ignore[attr-defined]
-            if not chunk:
-                break
-            pcm.extend(chunk)
-        if len(pcm) > limit:
-            raise AudioTooLong("audio exceeds limit")
-        process.stdout.close()
-        if process.wait(timeout=max(0, deadline - time.monotonic())):
-            raise ValueError("undecodable audio")
-        return np.frombuffer(pcm[:len(pcm) // 4 * 4], dtype="<f4").copy()
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-        writer.join(timeout=1)
-        if process.stdout is not None:
+        upload.write(data)
+        upload.flush()
+        upload.seek(0)
+    except BaseException:
+        upload.close()
+        raise
+    return upload
+
+
+def decode_audio(data: bytes, max_seconds: int = 600) -> np.ndarray:
+    # A pipe is not enough: mp4/m4a often has its index at the end, and ffmpeg then
+    # returned no audio at all, without an error.
+    with _memory_file(data) as upload:
+        descriptor = upload.fileno()
+        # ffmpeg stops decoding after one extra second; stop consuming PCM at the actual limit.
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-i", f"/dev/fd/{descriptor}", "-t", str(max_seconds + 1), "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"]
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=(descriptor,))
+        try:
+            assert process.stdout is not None
+            limit = max_seconds * SAMPLE_RATE * 4
+            pcm = bytearray()
+            deadline = time.monotonic() + 120
+            import select
+            while len(pcm) <= limit:
+                if not select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                    raise subprocess.TimeoutExpired(command, 120)
+                chunk = process.stdout.read1(min(65536, limit + 4 - len(pcm)))  # type: ignore[attr-defined]
+                if not chunk:
+                    break
+                pcm.extend(chunk)
+            if len(pcm) > limit:
+                raise AudioTooLong("audio exceeds limit")
             process.stdout.close()
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise ValueError("undecodable audio")
+            return np.frombuffer(pcm[:len(pcm) // 4 * 4], dtype="<f4").copy()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            if process.stdout is not None:
+                process.stdout.close()
+
+
+class _MaskToken(logging.Filter):
+    """uvicorn logs WebSocket addresses even without an access log; clients may put the token there."""
+
+    _TOKEN = re.compile(r"([?&]token=)[^&\s\"']+", re.IGNORECASE)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "token=" in message.lower():
+            record.msg, record.args = self._TOKEN.sub(r"\1***", message), ()
+        return True
+
+
+_mask_token = _MaskToken()
 
 
 def create_app(settings: Settings, scheduler: Scheduler | None = None, provider: Any = None, control_socket: bool = True) -> FastAPI:
@@ -207,6 +229,9 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     async def lifespan(_app: FastAPI):
         app.state.loop = asyncio.get_running_loop()
         remove_leftover_uploads()
+        # Here, because uvicorn sets up its loggers before the application starts.
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            logging.getLogger(name).addFilter(_mask_token)
         await refresh()
         if control_socket:
             await control.start()

@@ -246,3 +246,34 @@ def test_a_finished_result_is_gone_after_ten_minutes(root, monkeypatch):
         later[0] = 600
         answer = client.get(url, headers=HEADERS)
         assert answer.status_code == 404 and SPOKEN not in json.dumps(answer.json())
+
+
+def test_uvicorn_log_lines_never_contain_the_token():
+    import logging
+
+    from viska_server.app import _mask_token
+
+    record = logging.LogRecord(
+        "uvicorn.error", logging.INFO, __file__, 1, '%s - "WebSocket %s" [accepted]',
+        ("127.0.0.1:5", "/v1/dictate?token=secret-value&x=1"), None,
+    )
+    assert _mask_token.filter(record)
+    assert record.getMessage() == '127.0.0.1:5 - "WebSocket /v1/dictate?token=***&x=1" [accepted]'
+    plain = logging.LogRecord("uvicorn.error", logging.INFO, __file__, 1, "Started %s", ("ok",), None)
+    assert _mask_token.filter(plain) and plain.getMessage() == "Started ok"
+
+
+def test_upload_with_the_index_at_the_end_is_decoded(tmp_path):
+    import shutil
+    import subprocess
+
+    from viska_server.app import decode_audio
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg is not installed")
+    path = tmp_path / "tone.m4a"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=2", "-c:a", "aac", str(path)], check=True)
+    assert path.read_bytes().rfind(b"moov") > path.read_bytes().find(b"mdat")
+    assert abs(len(decode_audio(path.read_bytes())) / 16000 - 2) < 0.2
+    with pytest.raises(ValueError):
+        decode_audio(b"not audio")
