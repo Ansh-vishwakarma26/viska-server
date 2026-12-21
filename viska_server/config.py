@@ -1,6 +1,7 @@
 """Validated schema-one TOML configuration and secret loading."""
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import os
@@ -9,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from . import __version__
 
 try:
     import tomllib
@@ -259,6 +262,44 @@ def migrate(path: Path | None = None) -> list[str]:
             changed.append("server.progressive=true")
         done_dir.mkdir(parents=True, exist_ok=True)
         marker.write_text("0.3.2\n", encoding="utf-8")
+    changed += _retire_old_prompts(done_dir)
+    return changed
+
+
+def replaced_prompt_path(language: str) -> Path:
+    """Where `migrate` puts a server prompt that a new standard prompt replaces."""
+    return root_path(f"/etc/viska-server/prompts/{language}.txt.replaced-{__version__}")
+
+
+def _retire_old_prompts(done_dir: Path) -> list[str]:
+    """Let a changed standard prompt win over a prompt saved on the server before it.
+
+    The marker holds the hash of the standard prompt that was in force at the last
+    migration, so a prompt the administrator writes afterwards stays until the standard
+    changes again. Nothing here may fail an update.
+    """
+    from .prompts import bundled, override_path
+
+    changed: list[str] = []
+    for language in ("sv", "en"):
+        try:
+            digest = hashlib.sha256(bundled(language)["intuitive"].encode("utf-8")).hexdigest()
+            marker = done_dir / f"standard-prompt-{language}"
+            try:
+                seen = marker.read_bytes().strip()
+            except OSError:
+                seen = b""
+            if seen == digest.encode():
+                continue
+            override = override_path(language)
+            if override.is_file():
+                os.replace(override, replaced_prompt_path(language))
+                changed.append(f"prompt.{language}=standard")
+            # Not reached when the file could not be moved: the next migration tries again.
+            done_dir.mkdir(parents=True, exist_ok=True)
+            marker.write_text(digest + "\n", encoding="utf-8")
+        except (OSError, ValueError, KeyError) as exc:
+            log.warning("prompt_migration_failed language=%s type=%s", language, type(exc).__name__)
     return changed
 
 

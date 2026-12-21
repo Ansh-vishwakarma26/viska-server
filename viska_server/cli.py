@@ -19,8 +19,18 @@ import tomlkit
 
 from . import __version__, lan, tls
 from .catalog import catalog, install, installed, model_path
-from .config import CONFIG, SECRETS, ConfigError, Settings, migrate, read_secrets, root_path
+from .config import (
+    CONFIG,
+    SECRETS,
+    ConfigError,
+    Settings,
+    migrate,
+    read_secrets,
+    replaced_prompt_path,
+    root_path,
+)
 from .control import request
+from .prompts import bundled, server_prompt
 
 
 def root_required() -> None:
@@ -425,6 +435,9 @@ def main(argv: list[str] | None = None) -> int:
             root_required()
             for change in migrate():
                 print(f"migrated {change}")
+                if change.startswith("prompt."):
+                    moved = replaced_prompt_path(change.removeprefix("prompt.").partition("=")[0])
+                    print(f"  the previous server prompt was moved to {moved}")
         elif command == "status":
             if action or arguments:
                 parser.error("invalid status command")
@@ -503,12 +516,12 @@ def main(argv: list[str] | None = None) -> int:
             lang = arguments[0] if arguments else "sv"
             path = prompt_file(lang)
             if action == "show":
-                print(path.read_text() if path.exists() else __import__("json").loads((Path(__file__).parent / "vendor/prompts" / f"{lang}.json").read_text())["intuitive"])
+                print(server_prompt(lang) or bundled(lang)["intuitive"])
             elif action == "edit":
                 root_required()
                 path.parent.mkdir(parents=True, exist_ok=True)
                 if not path.exists():
-                    path.write_text(__import__("json").loads((Path(__file__).parent / "vendor/prompts" / f"{lang}.json").read_text())["intuitive"])
+                    path.write_text(bundled(lang)["intuitive"], encoding="utf-8")
                 edit(path)
                 reload_service()
             elif action == "reset":
