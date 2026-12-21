@@ -226,10 +226,10 @@ def test_uploads_left_by_an_earlier_release_are_removed_at_start(root):
     meeting_dir = root / "root/var/lib/viska-server/meetings"
     meeting_dir.mkdir(parents=True)
     (meeting_dir / "upload-abc123").write_bytes(PCM)
-    (meeting_dir / "notes").write_text("not ours")
+    (meeting_dir / "transcript.txt").write_text("spoken text")
     app, _engine = application()
     with TestClient(app):
-        assert [path.name for path in meeting_dir.iterdir()] == ["notes"]
+        assert list(meeting_dir.iterdir()) == []
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")

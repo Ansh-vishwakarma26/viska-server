@@ -31,7 +31,7 @@ def test_openrouter_is_a_valid_provider_with_defaults(root):  # noqa: F811
     assert loaded.proofread["provider"] == "openrouter"
     assert loaded.proofread["model"] == "" and loaded.proofread["base_url"] == ""
     assert loaded.proofread["openrouter_provider"] == ""
-    assert proofread_model(loaded.proofread) == "moonshotai/kimi-k3"
+    assert proofread_model(loaded.proofread) == "deepseek/deepseek-v4.1-flash-1214"
     assert Settings().proofread["openrouter_provider"] == ""
 
 
@@ -89,7 +89,7 @@ def provider_settings(root, body, secrets=""):  # noqa: F811
 def test_openrouter_defaults_and_zdr_without_a_fixed_provider(root):  # noqa: F811
     url, body = sent(build(provider_settings(root, '[proofread]\nprovider = "openrouter"\n', "OPENROUTER_API_KEY=k\n")))
     assert url == "https://openrouter.ai/api/v1/chat/completions"
-    assert body["model"] == "moonshotai/kimi-k3"
+    assert body["model"] == "deepseek/deepseek-v4.1-flash-1214"
     assert body["provider"] == {"zdr": True}
 
 
@@ -219,7 +219,7 @@ def test_control_status_shows_provider_model_and_fixed_provider_but_no_key():
     cfg = replace(Settings(token=TOKEN, openrouter_api_key="sk-or-secret"), proofread=Settings().proofread | {"provider": "openrouter", "openrouter_provider": "river"})
     status = Control(Scheduler(cfg, factory=FakeEngine)).status()
     proof = status["proofread"]
-    assert (proof["provider"], proof["model"], proof["openrouter_provider"]) == ("openrouter", "moonshotai/kimi-k3", "river")
+    assert (proof["provider"], proof["model"], proof["openrouter_provider"]) == ("openrouter", "deepseek/deepseek-v4.1-flash-1214", "river")
     assert "sk-or-secret" not in json.dumps(status)
 
 
@@ -227,9 +227,9 @@ def test_status_text_for_openrouter_and_its_key_hint():
     from viska_server.cli import format_status
 
     base = {"version": "x", "uptime": 5, "device": "cpu", "compute_type": "int8", "sessions": 0, "sessions_total": 0, "queue_depth": 0, "models": {}, "vram": {"free_mb": None, "total_mb": None}, "gpu_budget_mb": 0, "reserve_mb": 0, "languages": {}, "limits": {"max_audio_seconds": 60, "idle_timeout_seconds": 30, "progressive": True}, "errors_total": 0, "recent_errors": [], "updates": {"mode": "auto", "last_check": None, "result": None}}
-    proof = {"provider": "openrouter", "model": "moonshotai/kimi-k3", "openrouter_provider": "river", "timeout_seconds": 8.0, "max_timeout_seconds": 120.0}
+    proof = {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash-1214", "openrouter_provider": "river", "timeout_seconds": 8.0, "max_timeout_seconds": 120.0}
     text = format_status(base | {"proofread": proof | {"available": False, "reason": "no_api_key"}})
-    assert "openrouter / moonshotai/kimi-k3 via river: unavailable: no API key: run sudo viska-server keys set openrouter" in text
+    assert "openrouter / deepseek/deepseek-v4.1-flash-1214 via river: unavailable: no API key: run sudo viska-server keys set openrouter" in text
     assert "keys set ollama" not in text
     assert "available" in format_status(base | {"proofread": proof | {"available": True, "reason": None}})
 
@@ -252,7 +252,7 @@ def patch_installed():
 def test_health_shows_openrouter_provider_model_and_fixed_provider_without_secrets():
     cfg = replace(Settings(token=TOKEN, openrouter_api_key="sk-or-secret"), proofread=Settings().proofread | {"provider": "openrouter", "openrouter_provider": "river"})
     data = health(cfg)
-    assert data["proofread_provider"] == {"provider": "openrouter", "model": "moonshotai/kimi-k3", "openrouter_provider": "river"}
+    assert data["proofread_provider"] == {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash-1214", "openrouter_provider": "river"}
     assert "sk-or-secret" not in json.dumps(data)
 
 
@@ -277,7 +277,7 @@ def _ok(body_log):
 
 def test_openrouter_switches_reasoning_off():
     from viska_server.proofread.openai_compat import OpenAICompatibleProvider
-    provider = OpenAICompatibleProvider("moonshotai/kimi-k3", 8.0, "k", "https://openrouter.ai/api/v1", openrouter=True)
+    provider = OpenAICompatibleProvider("deepseek/deepseek-v4.1-flash-1214", 8.0, "k", "https://openrouter.ai/api/v1", openrouter=True)
     seen: list[dict] = []
     mock(provider, _ok(seen))
     provider.request([{"role": "user", "content": "hej"}])

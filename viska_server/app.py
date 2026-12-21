@@ -179,11 +179,17 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
             if job["status"] in ("done", "error", "cancelled") and now - job["updated"] >= MEETING_RESULT_SECONDS - MEETING_EXPIRY_INTERVAL:
                 meetings.pop(key, None)
 
-    def remove_leftover_uploads() -> None:
-        # Releases before 0.4.5 gave uploads a name, which a killed process left behind.
-        for leftover in meeting_dir.glob("upload-*"):
+    def remove_leftover_audio() -> None:
+        # Nothing belongs in this directory between jobs. Releases before 0.4.5 gave uploads
+        # a name, which a killed process left behind; transcripts were never written.
+        removed = 0
+        for leftover in meeting_dir.glob("*"):
             with contextlib.suppress(OSError):
-                leftover.unlink()
+                if leftover.is_file() or leftover.is_symlink():
+                    leftover.unlink()
+                    removed += 1
+        if removed:
+            log.info("leftover_audio_removed files=%d", removed)
 
     async def expiry_loop() -> None:
         # Its own task: model loading in periodic() must not delay the expiry.
@@ -228,7 +234,7 @@ def create_app(settings: Settings, scheduler: Scheduler | None = None, provider:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         app.state.loop = asyncio.get_running_loop()
-        remove_leftover_uploads()
+        remove_leftover_audio()
         # Here, because uvicorn sets up its loggers before the application starts.
         for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
             logging.getLogger(name).addFilter(_mask_token)

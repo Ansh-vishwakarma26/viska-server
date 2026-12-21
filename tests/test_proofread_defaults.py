@@ -39,19 +39,19 @@ def mock(provider, handler) -> None:
 
 # ---- default model and migration ----------------------------------------------------------
 
-def test_ollama_cloud_default_is_kimi_and_local_keeps_gemma():
-    assert OllamaProvider(True, "", 8.0).model == "kimi-k3"
+def test_ollama_cloud_default_is_deepseek_1214_and_local_keeps_gemma():
+    assert OllamaProvider(True, "", 8.0).model == "deepseek-v4.1-flash:1214"
     assert OllamaProvider(False, "", 8.0).model == "gemma4"
-    assert build(Settings(token=TOKEN)).model == "kimi-k3"
+    assert build(Settings(token=TOKEN)).model == "deepseek-v4.1-flash:1214"
 
 
 @pytest.mark.parametrize("legacy", ["deepseek-v4.1-flash:1017", "deepseek-v4.1-flash"])
-def test_config_naming_the_old_default_gets_kimi_without_rewriting_the_file(root, legacy):
+def test_config_naming_the_old_default_gets_the_current_one_without_rewriting_the_file(root, legacy):
     path = write_config(root, f'[proofread]\nprovider = "ollama_cloud"\nmodel = "{legacy}"\n')
     before = path.read_text()
     settings = Settings.load()
-    assert settings.proofread["model"] == "kimi-k3"
-    assert build(settings).model == "kimi-k3"
+    assert settings.proofread["model"] == "deepseek-v4.1-flash:1214"
+    assert build(settings).model == "deepseek-v4.1-flash:1214"
     assert path.read_text() == before
 
 

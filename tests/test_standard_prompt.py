@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 
 import pytest
 
-from viska_server import __version__, cli, prompts
-from viska_server.config import migrate, replaced_prompt_path
+from viska_server import cli, prompts
+from viska_server.config import Settings, migrate, proofread_model
 
 TOKEN = "a" * 40
 VENDOR = Path(__file__).resolve().parents[1] / "viska_server/vendor/prompts"
@@ -32,10 +31,6 @@ def root(tmp_path, monkeypatch):
 
 def server_file(root: Path, lang: str) -> Path:
     return root / f"etc/viska-server/prompts/{lang}.txt"
-
-
-def marker(root: Path, lang: str) -> Path:
-    return root / f"var/lib/viska-server/migrations/standard-prompt-{lang}"
 
 
 @pytest.fixture
@@ -71,74 +66,60 @@ def test_a_broken_server_file_falls_back_to_the_bundled_prompt(root):
     assert prompts.prompt("sv")[1] == "default"
 
 
-def test_migration_moves_an_older_prompt_aside_once(root):
-    server_file(root, "sv").write_text("Gammal egen prompt")
-    server_file(root, "en").write_text("Old own prompt")
-    replaced_prompt_path("sv").write_text("from an earlier round")
-    assert migrate() == ["prompt.sv=standard", "prompt.en=standard"]
-    assert not server_file(root, "sv").exists() and not server_file(root, "en").exists()
-    assert replaced_prompt_path("sv").name == f"sv.txt.replaced-{__version__}"
-    assert replaced_prompt_path("sv").read_text() == "Gammal egen prompt"
-    assert marker(root, "sv").read_text().strip() == hashlib.sha256(standard("sv").encode()).hexdigest()
-    assert prompts.prompt("sv")[1] == "default"
-    # A prompt written afterwards stays until the standard prompt changes again.
-    server_file(root, "sv").write_text("Ny egen prompt")
-    assert migrate() == []
-    assert prompts.prompt("sv") == (f"Ny egen prompt\n\n{prompts.frame('sv')}", "server")
-
-
-def test_a_changed_standard_prompt_retires_the_server_prompt_again(root):
-    assert migrate() == []  # no file: only the markers are written
-    assert marker(root, "sv").exists() and marker(root, "en").exists()
-    server_file(root, "sv").write_text("Egen prompt")
-    marker(root, "sv").write_text("hash of the previous standard prompt\n")
+def test_migration_removes_copies_and_never_touches_a_changed_prompt(root, old_standard):
+    server_file(root, "sv").write_text(OLD_STANDARD + "\n")
+    server_file(root, "en").write_text("Our own prompt")
     assert migrate() == ["prompt.sv=standard"]
-    assert replaced_prompt_path("sv").read_text() == "Egen prompt"
-
-
-def test_a_missing_marker_counts_as_changed(root):
-    migrate()
-    marker(root, "en").unlink()
-    server_file(root, "en").write_text("Own prompt")
-    assert migrate() == ["prompt.en=standard"]
-
-
-def test_a_broken_prompt_file_is_moved_like_any_other(root):
-    server_file(root, "sv").write_bytes(b"\xff\xfe\x00")
-    marker(root, "sv").parent.mkdir(parents=True)
-    marker(root, "sv").write_bytes(b"\xff\x00")
-    assert migrate() == ["prompt.sv=standard"]
-    assert replaced_prompt_path("sv").read_bytes() == b"\xff\xfe\x00"
-
-
-def test_a_directory_in_the_way_does_not_fail_the_update(root, caplog):
-    server_file(root, "sv").write_text("Egen prompt")
-    server_file(root, "en").mkdir()  # not a file: left alone
-    replaced_prompt_path("sv").mkdir()  # the move cannot succeed
+    assert not server_file(root, "sv").exists()
+    assert server_file(root, "en").read_text() == "Our own prompt"
     assert migrate() == []
-    assert server_file(root, "sv").read_text() == "Egen prompt" and not marker(root, "sv").exists()
-    assert "prompt_migration_failed language=sv" in caplog.text and "Egen prompt" not in caplog.text
+    assert prompts.prompt("sv")[1] == "default" and prompts.prompt("en")[1] == "server"
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-def test_an_unwritable_prompt_directory_does_not_fail_the_update(root):
-    server_file(root, "sv").write_text("Egen prompt")
+def test_a_changed_prompt_that_0_4_5_moved_aside_is_put_back(root, old_standard):
     directory = server_file(root, "sv").parent
-    directory.chmod(0o500)
-    try:
-        assert migrate() == []
-        assert server_file(root, "sv").exists() and not marker(root, "sv").exists()
-    finally:
-        directory.chmod(0o700)
-    assert migrate() == ["prompt.sv=standard"]  # tried again at the next update
+    (directory / "sv.txt.replaced-0.4.5").write_text("Egen prompt")
+    (directory / "en.txt.replaced-0.4.5").write_text(OLD_STANDARD)
+    assert migrate() == ["prompt.sv=restored"]
+    assert server_file(root, "sv").read_text() == "Egen prompt"
+    assert not server_file(root, "en").exists()
 
 
-def test_cli_says_where_the_old_prompt_went(root, capsys):
-    server_file(root, "sv").write_text("Egen prompt")
-    assert cli.main(["migrate"]) == 0
-    output = capsys.readouterr().out
-    assert "migrated prompt.sv=standard" in output and str(replaced_prompt_path("sv")) in output
-    assert "Egen prompt" not in output
+def test_a_prompt_written_after_0_4_5_wins_over_the_moved_one(root):
+    server_file(root, "sv").write_text("Ny prompt")
+    (server_file(root, "sv").parent / "sv.txt.replaced-0.4.5").write_text("Gammal prompt")
+    assert migrate() == []
+    assert server_file(root, "sv").read_text() == "Ny prompt"
+
+
+def test_a_broken_prompt_file_never_fails_the_update(root, caplog):
+    server_file(root, "sv").write_bytes(b"\xff\xfe\x00")
+    server_file(root, "en").mkdir()
+    assert migrate() == []
+    assert "prompt_migration_failed language=sv" in caplog.text
+
+
+@pytest.mark.parametrize(("body", "changes", "model"), [
+    ('provider = "openrouter"\nmodel = "moonshotai/kimi-k3"\nopenrouter_provider = "river"',
+     ["proofread.model=standard"], "deepseek/deepseek-v4.1-flash-1214"),
+    ('provider = "openrouter"\nopenrouter_provider = "inceptron/fp4"', [], "deepseek/deepseek-v4.1-flash-1214"),
+    ('provider = "openrouter"\nopenrouter_provider = "nebius/fp4"',
+     ["proofread.model=moonshotai/kimi-k3"], "moonshotai/kimi-k3"),
+    ('provider = "ollama_cloud"\nmodel = "kimi-k3"', ["proofread.model=standard"], "deepseek-v4.1-flash:1214"),
+    ('provider = "ollama_cloud"\nmodel = "glm-5.4"', [], "glm-5.4"),
+    ('provider = "ollama_local"', [], "gemma4"),
+])
+def test_the_former_default_model_is_replaced_once(root, body, changes, model):
+    config = root / "etc/viska-server/config.toml"
+    config.write_text(f"schema = 1\n# keep me\n[proofread]\n{body}\n")
+    config.chmod(0o640)
+    assert migrate() == changes
+    assert proofread_model(Settings.load().proofread) == model
+    assert "# keep me" in config.read_text() and config.stat().st_mode & 0o777 == 0o640
+    # An administrator who chooses the former model again keeps it.
+    config.write_text('schema = 1\n[proofread]\nprovider = "ollama_cloud"\nmodel = "kimi-k3"\n')
+    assert migrate() == []
+    assert proofread_model(Settings.load().proofread) == "kimi-k3"
 
 
 def test_cli_prompt_show_prints_the_prompt_in_force(root, old_standard, capsys):

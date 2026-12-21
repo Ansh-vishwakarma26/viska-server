@@ -4,6 +4,15 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-21
+
+### Changed
+- **DeepSeek V4.1 Flash 1214 is the default proofreading model** on Ollama Cloud and OpenRouter, instead of Kimi K3. An update moves a server on the former default once; choose Kimi K3 again and it stays. A server pinned to an OpenRouter provider without the new model keeps Kimi K3.
+
+### Fixed
+- **A prompt you have changed yourself is never moved by an update.** Only saved copies of a standard prompt are removed, so that they follow the current one. A changed prompt that 0.4.5 moved aside is put back.
+- **Everything left in the meeting folder is deleted at start.** Releases before 0.4.5 could leave the recording of an interrupted meeting there. Transcripts were never written to disk.
+
 ## [0.4.5] - 2026-12-21
 
 ### Added

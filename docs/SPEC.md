@@ -24,7 +24,7 @@ GPU. NVIDIA comes first; AMD/ROCm is experimental.
 | `/usr/local/bin/viska-server` | root | symlink to the launcher |
 | `/etc/viska-server/config.toml` | root:viska-server 0640 | the admin config (commented, see §5) |
 | `/etc/viska-server/secrets.env` | root:viska-server 0640 | `VISKA_SERVER_TOKEN=`, `OLLAMA_API_KEY=`, `OPENAI_COMPAT_API_KEY=` |
-| `/etc/viska-server/prompts/{sv,en}.txt` | root:viska-server 0640 | optional prompt overrides (absent, empty, unreadable or a copy of a standard prompt = bundled); `migrate` renames them to `<lang>.txt.replaced-<version>` when the standard prompt changes |
+| `/etc/viska-server/prompts/{sv,en}.txt` | root:viska-server 0640 | optional prompt overrides (absent, empty, unreadable or a copy of a standard prompt = bundled); `migrate` deletes a copy of a standard prompt and leaves a changed prompt alone |
 | `/etc/viska-server/install.env` | root 0644 | install profile: `ACCEL=cuda\|rocm\|cpu`, `EXPOSE=tailscale\|caddy\|none` (optionally with `lan`, see §14), `PUBLIC_URL=`, and `LAN_PORT=` only when `lan` was chosen |
 | `/var/lib/viska-server/` | viska-server 0750 (StateDirectory) | `models/<id>/`, `hf/`, `state.json` (measured VRAM per model, schema) |
 | `/var/lib/viska-server/tls/` | viska-server 0700 | `host.key` (0600) and `host.crt` (0644) for the optional local-network listener (§14); exists only after `lan enable` |
@@ -64,7 +64,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 ## 4. Protocol (HOST_PROTOCOL v1 plus these additive extensions)
 
 - **`GET /health`** (no auth, no keyring, no network, no model access):
-  `{"status":"ok","app":"viska","product":"viska-server","version":"0.4.5","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"max_prompt_chars":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
+  `{"status":"ok","app":"viska","product":"viska-server","version":"0.4.6","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"max_prompt_chars":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.
@@ -175,7 +175,7 @@ gpu_index = 0
 [proofread]
 enabled = true
 provider = "ollama_cloud"    # ollama_cloud | ollama_local | openai_compatible | openrouter
-model = ""                   # "" = provider default (ollama_cloud: kimi-k3, ollama_local: gemma4, openrouter: moonshotai/kimi-k3)
+model = ""                   # "" = provider default (ollama_cloud: deepseek-v4.1-flash:1214, ollama_local: gemma4, openrouter: deepseek/deepseek-v4.1-flash-1214)
 base_url = ""                # ollama_local default http://127.0.0.1:11434; required for openai_compatible; openrouter default https://openrouter.ai/api/v1
 openrouter_provider = ""     # openrouter (or openai_compatible on openrouter.ai) only: "" = any ZDR provider, else a slug or endpoint tag such as river or nebius/fp4
 timeout_seconds = 8.0
@@ -299,7 +299,7 @@ Progressive transcription is granted only when `[server] progressive = true` and
 - **`ollama_cloud`:**
   - `POST https://ollama.com/api/chat`, `Authorization: Bearer $OLLAMA_API_KEY`
   - `think:false`, `stream:false`, `options.temperature=0`
-  - default model `kimi-k3` (a config that names the earlier default, `deepseek-v4.1-flash:1017` or `deepseek-v4.1-flash`, with `ollama_cloud` also uses `kimi-k3`; the file is not rewritten)
+  - default model `deepseek-v4.1-flash:1214` (a config that names an older build, `deepseek-v4.1-flash:1017` or `deepseek-v4.1-flash`, uses it too; the file is not rewritten)
 - **`ollama_local`:** `base_url` (default `http://127.0.0.1:11434`) `/api/chat`, same body, default model `gemma4`.
 - **`openai_compatible`:**
   - `base_url` + `/v1/chat/completions`, optional `Authorization: Bearer $OPENAI_COMPAT_API_KEY`
@@ -308,17 +308,17 @@ Progressive transcription is granted only when `[server] progressive = true` and
   - when `openrouter_provider` is set, the provider object becomes `{"zdr": true, "only": ["<slug>"], "allow_fallbacks": false}`
   - for vLLM, llama.cpp server, LM Studio and the like
 - **`openrouter`:**
-  - the OpenAI-compatible class with `base_url` default `https://openrouter.ai/api/v1` (`/chat/completions`; a `base_url` that already ends in `/v1` gets no second `/v1`) and default model `moonshotai/kimi-k3`
+  - the OpenAI-compatible class with `base_url` default `https://openrouter.ai/api/v1` (`/chat/completions`; a `base_url` that already ends in `/v1` gets no second `/v1`) and default model `deepseek/deepseek-v4.1-flash-1214`
   - key: `OPENROUTER_API_KEY`, falling back to `OPENAI_COMPAT_API_KEY`; without either, the proofreading reason is `no_api_key` (`sudo viska-server keys set openrouter`)
   - the body always carries `"provider": {"zdr": true}`; with `openrouter_provider` (lowercase `[a-z0-9._/-]`, at most 80 characters, otherwise `config check` fails) it is `{"zdr": true, "only": ["<slug>"], "allow_fallbacks": false}`
   - OpenRouter answering 404 or 400 "No endpoints found matching your data policy" means it has no ZDR endpoint for the model at that provider: the server logs `proofread_no_zdr_endpoint` (no key, no text) and the dictation falls back to the raw transcript with `proofread_failed`
   - `/health` adds `proofread_provider` (`provider`, `model`, `openrouter_provider`) when OpenRouter is in use, and `status` shows `openrouter / <model> via <slug>`; no key is ever shown
-  - example, Kimi K3 pinned to River (data centres in Finland and Iceland, zero storage; Nebius in the Netherlands is an alternative):
+  - example, the default model pinned to River (data centres in Finland and Iceland, zero storage; Inceptron in Finland is an alternative):
     ```toml
     [proofread]
     enabled = true
     provider = "openrouter"
-    model = "moonshotai/kimi-k3"
+    model = "deepseek/deepseek-v4.1-flash-1214"
     openrouter_provider = "river"
     ```
     then `sudo viska-server keys set openrouter`, `sudo viska-server config check`, `sudo systemctl restart viska-server`
@@ -378,7 +378,7 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 | `update` | `systemctl start viska-server-update.service`, then follows the journal |
 | `update --check` | asks the updater for the available version without installing |
 | `doctor` | checks: OS, systemd, driver and `nvidia-smi`, CUDA libraries importable, `ctranslate2.get_cuda_device_count()`, ROCm devices, config validity, mapped models installed, port listening, `/health`, Tailscale/Caddy status, disk space in `/var/lib`, clock sync; with the local network on also: the listener answers with TLS, the certificate is readable and matches its key, the served certificate matches `host.crt`, and a warning when any adapter has a public IPv4 address |
-| `migrate` | run by the updater: migrates config schema and state, and retires server prompts when the standard prompt changed |
+| `migrate` | run by the updater: migrates config schema and state, moves the former default proofreading model to the current one once, and deletes saved copies of standard prompts |
 | `version` | |
 
 ## 11. Install, update, uninstall
@@ -446,11 +446,13 @@ are kept; the file is validated and then the service is reloaded (`systemctl rel
 4. Download the wheel (≤ 200 MB) and check size and sha256. Build `/opt/viska-server/releases/<v>.tmp`, install the wheel with the extras from install.env, and rename the directory to `<v>`.
 5. Send `drain` (timeout 600 s); if active sessions remain, `resume` and exit, so the next run retries.
 6. Back up config.toml, run `<new>/bin/viska-server migrate`, switch `current` atomically (`ln -sfn` to a tmp name, then `mv -T`), and `systemctl restart viska-server`.
-   - `migrate` keeps the SHA-256 of each bundled standard prompt in `<state>/migrations/standard-prompt-{sv,en}`.
-     When it differs (or the marker is missing), an existing `prompts/<lang>.txt` is renamed to
-     `<lang>.txt.replaced-<version>`, `prompt.<lang>=standard` is reported, and the marker is written even when
-     there was no file. A file that cannot be moved is logged and tried again next time; it never fails the update.
-     A rollback does not move the file back.
+   - `migrate` deletes `prompts/<lang>.txt` when it is a copy of any standard prompt (SHA-256 in `standard.json`)
+     and reports `prompt.<lang>=standard`. A prompt that differs from every standard prompt is never touched; one that
+     0.4.5 moved to `<lang>.txt.replaced-0.4.5` is put back (`prompt.<lang>=restored`). A failure is logged and never
+     fails the update.
+   - Once (`<state>/migrations/standard-model-deepseek-1214`), a server on the former default proofreading model
+     (`kimi-k3`, `moonshotai/kimi-k3` or `""`) moves to the current default. A server pinned to an OpenRouter provider
+     without that model keeps the former one, written out in the config.
 7. Health gate: `/health` on the configured bind address and port must return `ready:true` and the control `status` must show the home model in `gpu` (if one is configured) within 300 s.
    - **On failure:** switch `current` back, restore the config backup, restart, add the version to `bad_versions`, log an ERROR and exit 1.
    - **On success:** store the seq and keep the previous release plus the current one; delete older releases.

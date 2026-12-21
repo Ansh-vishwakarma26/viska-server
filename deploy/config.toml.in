@@ -51,7 +51,7 @@ gpu_index = 0
 # Whether to run proofreading.
 enabled = true
 # Provider: ollama_cloud, ollama_local, openai_compatible, openrouter.
-# For OpenRouter (default model moonshotai/kimi-k3, zero data retention always on), set the key with
+# For OpenRouter (default model deepseek/deepseek-v4.1-flash-1214, zero data retention always on), set the key with
 # `sudo viska-server keys set openrouter` and set provider = "openrouter" below.
 provider = "ollama_cloud"
 # Provider default model when empty.

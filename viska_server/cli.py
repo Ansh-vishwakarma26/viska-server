@@ -27,7 +27,6 @@ from .config import (
     Settings,
     migrate,
     read_secrets,
-    replaced_prompt_path,
     root_path,
 )
 from .control import request
@@ -438,9 +437,6 @@ def main(argv: list[str] | None = None) -> int:
             root_required()
             for change in migrate():
                 print(f"migrated {change}")
-                if change.startswith("prompt."):
-                    moved = replaced_prompt_path(change.removeprefix("prompt.").partition("=")[0])
-                    print(f"  the previous server prompt was moved to {moved}")
         elif command == "status":
             if action or arguments:
                 parser.error("invalid status command")

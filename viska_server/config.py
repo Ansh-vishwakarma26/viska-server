@@ -1,7 +1,6 @@
 """Validated schema-one TOML configuration and secret loading."""
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import logging
 import os
@@ -10,8 +9,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
-
-from . import __version__
 
 try:
     import tomllib
@@ -27,15 +24,22 @@ def root_path(path: str) -> Path:
 
 
 # Default model per proofreading provider; "" in config means "use this".
-OLLAMA_CLOUD_MODEL = "kimi-k3"
+OLLAMA_CLOUD_MODEL = "deepseek-v4.1-flash:1214"
 OLLAMA_LOCAL_MODEL = "gemma4"
-OPENROUTER_MODEL = "moonshotai/kimi-k3"
+OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # A provider slug or endpoint tag on OpenRouter, such as "river" or "nebius/fp4".
 _OPENROUTER_PROVIDER = re.compile(r"[a-z0-9._/-]{1,80}")
 PROOFREAD_PROVIDERS = ("ollama_cloud", "ollama_local", "openai_compatible", "openrouter")
 # Earlier Ollama Cloud defaults. A config that names one of these explicitly was most
 # likely written by an old installer, so it follows the new default.
+# The default from 0.4.3 to 0.4.5, replaced once by `migrate`.
+FORMER_DEFAULTS = {"ollama_cloud": "kimi-k3", "openrouter": "moonshotai/kimi-k3"}
+# OpenRouter providers with zero data retention for the default model (2026-12-21). A server
+# pinned to another one keeps the former default, which that provider was chosen for.
+_DEFAULT_MODEL_PROVIDERS = frozenset(
+    ["anyscale", "baseten", "cloudflare", "cohere", "coreweave", "crusoe", "deepinfra", "dekallm", "digitalocean", "doubleword", "featherless", "fireworks", "inceptron", "inferact-vllm", "inference-net", "inworld", "ionstream", "krea", "makora", "modal", "modelrun", "morph", "parasail", "pareto-inference", "particle-ai", "pearl-research", "perplexity", "primalabs", "primeintellect", "reka", "relace", "river", "sail-research", "tenstorrent", "tinfoil", "together", "venice", "wafer"]
+)
 LEGACY_OLLAMA_CLOUD_MODELS = ("deepseek-v4.1-flash:1017", "deepseek-v4.1-flash")
 
 def uses_openrouter(proofread: dict[str, Any]) -> bool:
@@ -247,58 +251,84 @@ def migrate(path: Path | None = None) -> list[str]:
         # transcribing while the speaker talks is the default, so switch it on once.
         if server is not None and server.get("progressive") is False:
             server["progressive"] = True
-            temporary = config.with_name(config.name + ".migrate")
-            temporary.write_text(tomlkit.dumps(doc), encoding="utf-8")
-            Settings.load(temporary)
-            info = config.stat()
-            # The service user reads the file through its group: keep owner, group and mode.
-            if hasattr(os, "chown"):
-                try:
-                    os.chown(temporary, info.st_uid, info.st_gid)
-                except PermissionError:
-                    pass
-            os.chmod(temporary, info.st_mode & 0o7777)
-            os.replace(temporary, config)
+            _replace_config(config, tomlkit.dumps(doc))
             changed.append("server.progressive=true")
         done_dir.mkdir(parents=True, exist_ok=True)
         marker.write_text("0.3.2\n", encoding="utf-8")
-    changed += _retire_old_prompts(done_dir)
+    changed += _adopt_standard_model(config, done_dir)
+    changed += _retire_standard_prompts()
     return changed
 
 
-def replaced_prompt_path(language: str) -> Path:
-    """Where `migrate` puts a server prompt that a new standard prompt replaces."""
-    return root_path(f"/etc/viska-server/prompts/{language}.txt.replaced-{__version__}")
+def _adopt_standard_model(config: Path, done_dir: Path) -> list[str]:
+    """Move a server that uses the former default proofreading model to the current one, once.
 
-
-def _retire_old_prompts(done_dir: Path) -> list[str]:
-    """Let a changed standard prompt win over a prompt saved on the server before it.
-
-    The marker holds the hash of the standard prompt that was in force at the last
-    migration, so a prompt the administrator writes afterwards stays until the standard
-    changes again. Nothing here may fail an update.
+    An administrator who picks the former model again afterwards keeps it.
     """
-    from .prompts import bundled, override_path
+    marker = done_dir / "standard-model-deepseek-1214"
+    if marker.exists():
+        return []
+    changed: list[str] = []
+    current = Settings.load(config).proofread
+    provider = current["provider"]
+    former = FORMER_DEFAULTS.get(provider)
+    pinned = str(current["openrouter_provider"]).split("/")[0]
+    if former and current["model"] in ("", former):
+        if provider == "openrouter" and pinned and pinned not in _DEFAULT_MODEL_PROVIDERS:
+            wanted = former
+        else:
+            wanted = ""  # the provider's default
+        if current["model"] != wanted:
+            import tomlkit
+
+            doc = tomlkit.parse(config.read_text(encoding="utf-8"))
+            doc.setdefault("proofread", tomlkit.table())["model"] = wanted
+            _replace_config(config, tomlkit.dumps(doc))
+            changed.append(f"proofread.model={wanted or 'standard'}")
+    done_dir.mkdir(parents=True, exist_ok=True)
+    marker.write_text("0.4.6\n", encoding="utf-8")
+    return changed
+
+
+def _replace_config(config: Path, text: str) -> None:
+    """Write a checked config in one step, keeping owner, group and mode."""
+    temporary = config.with_name(config.name + ".migrate")
+    temporary.write_text(text, encoding="utf-8")
+    Settings.load(temporary)
+    info = config.stat()
+    # The service user reads the file through its group: keep owner, group and mode.
+    if hasattr(os, "chown"):
+        try:
+            os.chown(temporary, info.st_uid, info.st_gid)
+        except PermissionError:
+            pass
+    os.chmod(temporary, info.st_mode & 0o7777)
+    os.replace(temporary, config)
+
+
+def _retire_standard_prompts() -> list[str]:
+    """Remove saved copies of a standard prompt; a prompt the administrator changed stays.
+
+    A copy of an earlier standard would hide every later improvement. Release 0.4.5 also
+    moved changed prompts aside, so one of those is put back. Nothing here may fail an update.
+    """
+    from .prompts import is_standard_prompt, override_path
 
     changed: list[str] = []
     for language in ("sv", "en"):
         try:
-            digest = hashlib.sha256(bundled(language)["intuitive"].encode("utf-8")).hexdigest()
-            marker = done_dir / f"standard-prompt-{language}"
-            try:
-                seen = marker.read_bytes().strip()
-            except OSError:
-                seen = b""
-            if seen == digest.encode():
-                continue
             override = override_path(language)
+            moved = override.with_name(f"{language}.txt.replaced-0.4.5")
             if override.is_file():
-                os.replace(override, replaced_prompt_path(language))
-                changed.append(f"prompt.{language}=standard")
-            # Not reached when the file could not be moved: the next migration tries again.
-            done_dir.mkdir(parents=True, exist_ok=True)
-            marker.write_text(digest + "\n", encoding="utf-8")
-        except (OSError, ValueError, KeyError) as exc:
+                if is_standard_prompt(override.read_text(encoding="utf-8")):
+                    override.unlink()
+                    changed.append(f"prompt.{language}=standard")
+            elif moved.is_file():
+                text = moved.read_text(encoding="utf-8").strip()
+                if text and not is_standard_prompt(text):
+                    os.replace(moved, override)
+                    changed.append(f"prompt.{language}=restored")
+        except (OSError, ValueError) as exc:
             log.warning("prompt_migration_failed language=%s type=%s", language, type(exc).__name__)
     return changed
 
