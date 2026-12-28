@@ -64,7 +64,7 @@ System user `viska-server` (no login, home `/var/lib/viska-server`). ROCm adds t
 ## 4. Protocol (HOST_PROTOCOL v1 plus these additive extensions)
 
 - **`GET /health`** (no auth, no keyring, no network, no model access):
-  `{"status":"ok","app":"viska","product":"viska-server","version":"0.4.6","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"max_prompt_chars":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
+  `{"status":"ok","app":"viska","product":"viska-server","version":"0.4.7","model":<model id for auto>,"device":"cuda|rocm|cpu","compute_type":"int8_float16|...","ready":bool,"proofread":bool,"max_audio_seconds":int,"max_prompt_chars":int,"features":["client_prompt"?,"progressive"?,"opus"?,"meetings"?,"diarize"?]}`
   - `proofread_reason` is added only when `proofread` is false: `disabled`, `no_api_key` or `unreachable`.
   - `progressive` is listed only when `[server] progressive = true`.
   - `ready` means at least one configured language has an installed model.

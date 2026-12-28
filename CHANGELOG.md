@@ -4,6 +4,11 @@ All notable changes to Viska Server are documented here. This project follows [K
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-28
+
+### Changed
+- The package metadata no longer lists an email address. The program code is unchanged apart from the version number.
+
 ## [0.4.6] - 2026-12-21
 
 ### Changed
